@@ -113,6 +113,17 @@ Two crates each solve half of this and neither combines them:
 Outside Rust the same operation lives inside GPAC, Bento4, ExifTool and
 mutagen — each time reimplemented, each time bound to its host tool.
 
+## Validate a finished output
+
+Run `cargo run --bin moover-validate -- export.mov [more.mp4 ...]` or call
+`moover::verify::validate_output(path)`. The command reports track, chunk and
+sample counts per file and exits unsuccessfully if any file fails. It reads
+sample tables and skips media payloads. Each indexed chunk must fit in a
+single `mdat` and nonempty chunks must be disjoint across all tracks.
+The check covers self-contained, unfragmented movies with `stsz` sizes and
+`stco` or `co64` offsets. It does not check decoding, timing, source equivalence
+or metadata preservation. A wrong offset into unused but in-bounds media can pass.
+
 ## Status
 
 Early. Nothing is stable. See [TASKS.md](TASKS.md).

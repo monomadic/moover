@@ -5,6 +5,12 @@ are never reused.
 
 ---
 
+### 16. Standalone output chunk validator — `done` (2026-12-04)
+
+Read-only API and CLI check chunk extents across tracks and multiple media
+boxes. This supplies the single-file part of task 4. Rewrite comparisons and
+timing tables remain open.
+
 ### 1. Scaffold the crate — `done` (2026-09-04)
 Cargo project, four-module skeleton (`boxes`, `tables`, `rewrite`, `verify`),
 manifest, and README.

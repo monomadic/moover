@@ -55,4 +55,4 @@ pub mod rewrite {}
 /// Prove a rewrite lost nothing before it is allowed to replace the original:
 /// box inventory, track count, sample counts, chunk extents inside the file,
 /// no overlapping chunk ranges, durations unchanged.
-pub mod verify {}
+pub mod verify;
