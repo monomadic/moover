@@ -5,6 +5,12 @@ are never reused.
 
 ---
 
+### 17. Cross-check sample tables in finished movies — `done` (2026-12-05)
+
+Check timing coverage, sample-description references and sync sample numbering
+without reading media payloads. Fixture tests include signed composition offsets,
+all-intra MOV and unknown sample-entry types.
+
 ### 16. Standalone output chunk validator — `done` (2026-12-04)
 
 Read-only API and CLI check chunk extents across tracks and multiple media

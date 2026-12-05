@@ -121,7 +121,9 @@ sample counts per file and exits unsuccessfully if any file fails. It reads
 sample tables and skips media payloads. Each indexed chunk must fit in a
 single `mdat` and nonempty chunks must be disjoint across all tracks.
 The check covers self-contained, unfragmented movies with `stsz` sizes and
-`stco` or `co64` offsets. It does not check decoding, timing, source equivalence
+`stco` or `co64` offsets. It checks sample counts in `stts` and optional `ctts`,
+`stsc` description references against `stsd`, and optional `stss` sample
+numbers for range and strict ordering. It does not check decoding, timestamp values, source equivalence
 or metadata preservation. A wrong offset into unused but in-bounds media can pass.
 
 ## Status

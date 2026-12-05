@@ -24,6 +24,11 @@ fn movie(second_offset: u64, sample_count: u32) -> Vec<u8> {
     fn track(offsets: Vec<u8>, runs: &[u32], sizes: &[u32]) -> Vec<u8> {
         let tables = [
             offsets,
+            atom(b"stts", words(&[0, 1, sizes[2], 1])),
+            atom(
+                b"stsd",
+                [words(&[0, 1]), atom(b"priv", vec![0; 8])].concat(),
+            ),
             atom(b"stsc", words(runs)),
             atom(b"stsz", words(sizes)),
         ]
@@ -151,4 +156,85 @@ fn offset_corruption_in_a_decodable_movie() {
         let e = validate_output(dir.0.join("bad.mp4")).unwrap_err();
         assert!(e.to_string().contains(reason), "{e}");
     }
+}
+
+// Each tag is unique in this single-track ffmpeg fixture. Offsets below
+// start at the FullBox version/flags, after its size and type.
+fn body(bytes: &[u8], kind: &[u8; 4]) -> usize {
+    let mut hits = bytes.windows(4).enumerate().filter(|(_, tag)| *tag == kind);
+    let i = hits.next().unwrap().0;
+    assert!(hits.next().is_none());
+    i + 4
+}
+
+#[test]
+fn timing_descriptions_and_sync_samples_in_real_movies() {
+    let dir = Dir::new("tables");
+    let generate = |name: &str, gop: &str, bframes: &str| {
+        let path = dir.0.join(name);
+        assert!(
+            Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=96x64:rate=25:duration=2",
+                    "-c:v",
+                    "libx264",
+                    "-threads",
+                    "1",
+                    "-g",
+                    gop,
+                    "-sc_threshold",
+                    "0",
+                    "-bf",
+                    bframes,
+                    "-movflags",
+                    "+negative_cts_offsets"
+                ])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(validate_output(&path).unwrap().samples, 50);
+        fs::read(path).unwrap()
+    };
+    let intra = generate("intra.mov", "1", "0");
+    assert!(!intra.windows(4).any(|b| b == b"stss"));
+    let src = generate("reordered.mp4", "10", "2");
+    let ctts = body(&src, b"ctts");
+    assert_eq!(src[ctts], 1);
+    let n = u32::from_be_bytes(src[ctts + 4..ctts + 8].try_into().unwrap()) as usize;
+    assert!((0..n).any(|i| src[ctts + 12 + 8 * i] & 0x80 != 0));
+    let path = dir.0.join("candidate.mp4");
+    for (kind, offset, value, reason) in [
+        (b"stts", 8, 49, "stts covers 49 samples"),
+        (b"ctts", 8, 51, "ctts covers"),
+        (b"stsc", 16, 0, "stsd index 0"),
+        (b"stsc", 16, 2, "stsd index 2"),
+        (b"stsd", 4, 2, "declares 2"),
+        (b"stss", 8, 0, "sample 0"),
+        (b"stss", 8, 51, "sample 51"),
+        (b"stss", 12, 1, "after 1"),
+        (b"stss", 16, 2, "after 11"),
+    ] {
+        let mut bad = src.clone();
+        let at = body(&src, kind) + offset;
+        bad[at..at + 4].copy_from_slice(&u32::to_be_bytes(value));
+        fs::write(&path, bad).unwrap();
+        let error = validate_output(&path).unwrap_err().to_string();
+        assert!(
+            error.contains("track 1") && error.contains(reason),
+            "{error}"
+        );
+    }
+    // A private codec still supplies a usable description index.
+    let mut unknown = src.clone();
+    let entry_kind = body(&src, b"stsd") + 12;
+    unknown[entry_kind..entry_kind + 4].copy_from_slice(b"priv");
+    fs::write(&path, unknown).unwrap();
+    validate_output(path).unwrap();
 }

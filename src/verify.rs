@@ -1,5 +1,7 @@
 //! Read-only structural checks for finished, self-contained, unfragmented movies.
-use mp4_atom::{Atom, Co64, FourCC, Header, ReadFrom, Stco, Stsc, Stsz, StszSamples};
+use mp4_atom::{
+    Atom, Co64, Ctts, FourCC, Header, ReadFrom, Stco, Stsc, Stss, Stsz, StszSamples, Stts,
+};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::ops::Range;
@@ -48,16 +50,83 @@ fn children(reader: &mut (impl Read + Seek), parent: Range<u64>) -> io::Result<V
     Ok(result)
 }
 
-fn one<'a>(boxes: &'a [BoxRef], kind: &[u8; 4]) -> io::Result<&'a BoxRef> {
+fn optional<'a>(boxes: &'a [BoxRef], kind: &[u8; 4]) -> io::Result<Option<&'a BoxRef>> {
     let kind = FourCC::new(kind);
     let mut found = boxes.iter().filter(|b| b.kind == kind);
-    let item = found
-        .next()
-        .ok_or_else(|| invalid(format!("missing {kind}")))?;
+    let item = found.next();
     if found.next().is_some() {
         return Err(invalid(format!("duplicate {kind}")));
     }
     Ok(item)
+}
+
+fn one<'a>(boxes: &'a [BoxRef], kind: &[u8; 4]) -> io::Result<&'a BoxRef> {
+    optional(boxes, kind)?.ok_or_else(|| invalid(format!("missing {}", FourCC::new(kind))))
+}
+
+// Count opaque sample entries by extent so private codecs need no decoder.
+fn description_count(reader: &mut (impl Read + Seek), stsd: &BoxRef) -> io::Result<u32> {
+    reader.seek(SeekFrom::Start(stsd.body.start))?;
+    let mut header = [0; 8];
+    reader
+        .take(stsd.body.end - stsd.body.start)
+        .read_exact(&mut header)
+        .map_err(|e| invalid(format!("stsd header: {e}")))?;
+    let declared = u32::from_be_bytes(header[4..].try_into().unwrap());
+    let entries = children(reader, stsd.body.start + 8..stsd.body.end)
+        .map_err(|e| invalid(format!("stsd entries: {e}")))?;
+    if entries.len() != declared as usize {
+        return Err(invalid(format!(
+            "stsd declares {declared} entries but contains {}",
+            entries.len()
+        )));
+    }
+    Ok(declared)
+}
+
+fn check_count(name: &str, actual: u64, expected: u64) -> io::Result<()> {
+    if actual != expected {
+        return Err(invalid(format!(
+            "{name} covers {actual} samples; stsz declares {expected}"
+        )));
+    }
+    Ok(())
+}
+
+fn check_sample_tables(
+    reader: &mut (impl Read + Seek),
+    boxes: &[BoxRef],
+    count: u64,
+) -> io::Result<()> {
+    let stts = table::<Stts>(reader, one(boxes, b"stts")?)?;
+    check_count(
+        "stts",
+        stts.entries.iter().map(|r| u64::from(r.sample_count)).sum(),
+        count,
+    )?;
+    if let Some(b) = optional(boxes, b"ctts")? {
+        let ctts = table::<Ctts>(reader, b)?;
+        check_count(
+            "ctts",
+            ctts.entries.iter().map(|r| u64::from(r.sample_count)).sum(),
+            count,
+        )?;
+    }
+    if let Some(b) = optional(boxes, b"stss")? {
+        let mut previous = 0;
+        for sample in table::<Stss>(reader, b)?.entries {
+            if sample == 0 || u64::from(sample) > count {
+                return Err(invalid(format!("stss sample {sample} outside 1..={count}")));
+            }
+            if sample <= previous {
+                return Err(invalid(format!(
+                    "stss sample {sample} after {previous} is not strictly increasing"
+                )));
+            }
+            previous = sample;
+        }
+    }
+    Ok(())
 }
 
 fn table<T: Atom>(reader: &mut (impl Read + Seek), b: &BoxRef) -> io::Result<T> {
@@ -112,14 +181,20 @@ fn track_chunks(
             .map(u64::from)
             .collect()
     };
+    let descriptions = description_count(reader, one(&boxes, b"stsd")?)?;
     let mut previous = 0;
     for run in &runs {
         if run.first_chunk <= previous
             || run.first_chunk as usize > offsets.len()
             || run.samples_per_chunk == 0
-            || run.sample_description_index == 0
         {
             return Err(invalid("invalid stsc run"));
+        }
+        if !(1..=descriptions).contains(&run.sample_description_index) {
+            return Err(invalid(format!(
+                "stsc run at chunk {} uses stsd index {} with {descriptions} entries",
+                run.first_chunk, run.sample_description_index
+            )));
         }
         previous = run.first_chunk;
     }
@@ -166,11 +241,13 @@ fn track_chunks(
     if sample != count {
         return Err(invalid("stsz contains unmapped samples"));
     }
+    check_sample_tables(reader, &boxes, count)?;
     Ok(count)
 }
 
 /// Check that all indexed chunks fit inside individual mdat payloads and no
-/// nonempty chunks overlap. Opens the file read-only and skips media payloads.
+/// nonempty chunks overlap. Check timing-table coverage, description references
+/// and sync sample numbering. Opens the file read-only and skips media payloads.
 /// A pass establishes byte-range consistency, not decodability or preservation
 /// relative to a source. Fragmented movies and compact size tables are unsupported.
 pub fn validate_output(path: impl AsRef<Path>) -> io::Result<Report> {
