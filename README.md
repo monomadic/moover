@@ -126,6 +126,14 @@ The check covers self-contained, unfragmented movies with `stsz` sizes and
 numbers for range and strict ordering. It does not check decoding, timestamp values, source equivalence
 or metadata preservation. A wrong offset into unused but in-bounds media can pass.
 
+Duration discrepancies appear in `Report::warnings` and on the CLI’s stderr.
+They do not fail validation. Media duration is checked against the decode-time
+table; track presentation uses the sum of edit segment durations (including
+empty edits and dwells), or the sample duration rescaled to movie time when
+unedited. Either adjacent tick is accepted for fractional conversions.
+Movie duration is compared with the longest calculated track presentation.
+Unspecified header durations are skipped.
+
 ## Status
 
 Early. Nothing is stable. See [TASKS.md](TASKS.md).

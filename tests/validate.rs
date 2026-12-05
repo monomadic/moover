@@ -238,3 +238,107 @@ fn timing_descriptions_and_sync_samples_in_real_movies() {
     fs::write(&path, unknown).unwrap();
     validate_output(path).unwrap();
 }
+
+#[test]
+fn duration_warnings_follow_the_media_and_movie_timelines() {
+    fn header(tag: &[u8; 4], id_or_scale: u32, duration: u64, wide: bool) -> Vec<u8> {
+        let mut bytes = vec![0; if wide { 20 } else { 12 }];
+        bytes[0] = u8::from(wide);
+        bytes.extend(id_or_scale.to_be_bytes());
+        if tag == b"tkhd" {
+            bytes.extend([0; 4]);
+        }
+        if wide {
+            bytes.extend(duration.to_be_bytes());
+        } else {
+            bytes.extend((duration as u32).to_be_bytes());
+        }
+        bytes.resize(
+            bytes.len()
+                + match tag {
+                    b"mdhd" => 4,
+                    b"tkhd" => 60,
+                    _ => 80,
+                },
+            0,
+        );
+        atom(tag, bytes)
+    }
+    let dir = Dir::new("duration");
+    let path = dir.0.join("duration.mov");
+    let check = |media: u64, track: u64, movie: u64, edits: &[(u32, i32, i32)], wide: bool| {
+        let stbl = atom(
+            b"stbl",
+            [
+                atom(b"stts", words(&[0, 1, 1, 1001])),
+                atom(b"stsz", words(&[0, 2, 1])),
+                atom(b"stsc", words(&[0, 1, 1, 1, 1])),
+                atom(
+                    b"stsd",
+                    [words(&[0, 1]), atom(b"priv", vec![0; 8])].concat(),
+                ),
+                atom(b"stco", words(&[0, 1, 8])),
+            ]
+            .concat(),
+        );
+        let mut trak = header(b"tkhd", 7, track, wide);
+        if !edits.is_empty() {
+            let mut list = words(&[if wide { 1 << 24 } else { 0 }, edits.len() as u32]);
+            for &(length, start, rate) in edits {
+                if wide {
+                    list.extend(u64::from(length).to_be_bytes());
+                    list.extend(i64::from(start).to_be_bytes());
+                } else {
+                    list.extend(length.to_be_bytes());
+                    list.extend(start.to_be_bytes());
+                }
+                list.extend(rate.to_be_bytes());
+            }
+            trak.extend(atom(b"edts", atom(b"elst", list)));
+        }
+        trak.extend(atom(
+            b"mdia",
+            [header(b"mdhd", 30000, media, wide), atom(b"minf", stbl)].concat(),
+        ));
+        fs::write(
+            &path,
+            [
+                atom(b"mdat", vec![0; 2]),
+                atom(
+                    b"moov",
+                    [header(b"mvhd", 1000, movie, wide), atom(b"trak", trak)].concat(),
+                ),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        validate_output(&path).unwrap().warnings
+    };
+    for wide in [false, true] {
+        // 1001 / 30000 s can be stored as 33 or 34 movie ticks.
+        assert!(check(1001, 33, 34, &[], wide).is_empty());
+        let edits = [
+            (90, -1, 65536),
+            (10, 10, 65536),
+            (7, 100, 0),
+            (8, 10, 131072),
+        ];
+        assert!(check(1001, 115, 115, &edits, wide).is_empty());
+        let warnings = check(999, 116, 200, &edits, wide);
+        assert_eq!(warnings.len(), 3);
+        for (w,expected) in warnings.iter().zip(["track 7 mdhd declares 999 ticks; stts gives 1001 ticks (30000 ticks/s)",
+            "track 7 tkhd declares 116 ticks; elst gives 115 ticks (1000 ticks/s)",
+            "movie mvhd declares 200 ticks; longest track presentation gives 115 ticks (1000 ticks/s)"]) { assert_eq!(w,expected); }
+        let cli = Command::new(env!("CARGO_BIN_EXE_moover-validate"))
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(cli.status.success());
+        let stderr = String::from_utf8(cli.stderr).unwrap();
+        for warning in &warnings {
+            assert!(stderr.contains(warning));
+        }
+        let unknown = if wide { u64::MAX } else { u64::from(u32::MAX) };
+        assert!(check(unknown, unknown, unknown, &[], wide).is_empty());
+    }
+}

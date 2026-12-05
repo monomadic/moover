@@ -8,13 +8,18 @@ fn main() -> ExitCode {
     let mut status = ExitCode::SUCCESS;
     for path in paths {
         match moover::verify::validate_output(&path) {
-            Ok(r) => println!(
-                "{}: {} tracks, {} chunks, {} samples",
-                path.display(),
-                r.tracks,
-                r.chunks,
-                r.samples
-            ),
+            Ok(r) => {
+                for warning in &r.warnings {
+                    eprintln!("{}: warning: {warning}", path.display());
+                }
+                println!(
+                    "{}: {} tracks, {} chunks, {} samples",
+                    path.display(),
+                    r.tracks,
+                    r.chunks,
+                    r.samples
+                );
+            }
             Err(e) => {
                 eprintln!("{}: {e}", path.display());
                 status = ExitCode::FAILURE;

@@ -5,6 +5,11 @@ are never reused.
 
 ---
 
+### 18. Report duration mismatches as warnings — `done` (2026-12-05)
+
+Check media, edited track and movie durations and report their values and
+timescales without blocking publication.
+
 ### 17. Cross-check sample tables in finished movies — `done` (2026-12-05)
 
 Check timing coverage, sample-description references and sync sample numbering

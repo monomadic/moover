@@ -1,6 +1,6 @@
 //! Read-only structural checks for finished, self-contained, unfragmented movies.
 use mp4_atom::{
-    Atom, Co64, Ctts, FourCC, Header, ReadFrom, Stco, Stsc, Stss, Stsz, StszSamples, Stts,
+    Atom, Co64, Ctts, Elst, FourCC, Header, ReadFrom, Stco, Stsc, Stss, Stsz, StszSamples, Stts,
 };
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
@@ -20,6 +20,8 @@ pub struct Report {
     pub chunks: usize,
     /// Number of samples assigned to those chunks.
     pub samples: u64,
+    /// Nonfatal duration discrepancies, expressed in the declaring header’s timescale.
+    pub warnings: Vec<String>,
 }
 
 struct BoxRef {
@@ -97,7 +99,7 @@ fn check_sample_tables(
     reader: &mut (impl Read + Seek),
     boxes: &[BoxRef],
     count: u64,
-) -> io::Result<()> {
+) -> io::Result<u64> {
     let stts = table::<Stts>(reader, one(boxes, b"stts")?)?;
     check_count(
         "stts",
@@ -126,7 +128,11 @@ fn check_sample_tables(
             previous = sample;
         }
     }
-    Ok(())
+    Ok(stts
+        .entries
+        .iter()
+        .map(|r| u64::from(r.sample_count) * u64::from(r.sample_delta))
+        .sum())
 }
 
 fn table<T: Atom>(reader: &mut (impl Read + Seek), b: &BoxRef) -> io::Result<T> {
@@ -143,6 +149,167 @@ fn table<T: Atom>(reader: &mut (impl Read + Seek), b: &BoxRef) -> io::Result<T> 
     Ok(table)
 }
 
+// Read the versioned timing prefix only. QuickTime and ISO headers can have
+// different trailing fields. All-ones means the duration is unspecified.
+struct Timing {
+    scale_or_id: u32,
+    duration: Option<u64>,
+}
+
+fn timing(
+    reader: &mut (impl Read + Seek),
+    boxes: &[BoxRef],
+    kind: &[u8; 4],
+) -> io::Result<Option<Timing>> {
+    let Some(b) = optional(boxes, kind)? else {
+        return Ok(None);
+    };
+    reader.seek(SeekFrom::Start(b.body.start))?;
+    let mut data = reader.take(b.body.end - b.body.start);
+    let mut flags = [0; 4];
+    data.read_exact(&mut flags)?;
+    let dates = match flags[0] {
+        0 => 8,
+        1 => 16,
+        _ => return Ok(None),
+    };
+    let mut scratch = [0; 16];
+    data.read_exact(&mut scratch[..dates])?;
+    let mut word = [0; 4];
+    data.read_exact(&mut word)?;
+    let scale_or_id = u32::from_be_bytes(word);
+    if kind == b"tkhd" {
+        data.read_exact(&mut word)?;
+    }
+    let duration = if flags[0] == 0 {
+        data.read_exact(&mut word)?;
+        let d = u32::from_be_bytes(word);
+        (d != u32::MAX).then_some(u64::from(d))
+    } else {
+        let mut wide = [0; 8];
+        data.read_exact(&mut wide)?;
+        let d = u64::from_be_bytes(wide);
+        (d != u64::MAX).then_some(d)
+    };
+    Ok(Some(Timing {
+        scale_or_id,
+        duration,
+    }))
+}
+
+#[derive(Clone, Copy)]
+struct MovieTicks {
+    low: u128,
+    high: u128,
+}
+
+impl MovieTicks {
+    fn compare(
+        self,
+        label: &str,
+        declared: Option<u64>,
+        scale: u32,
+        source: &str,
+        warnings: &mut Vec<String>,
+    ) {
+        let Some(d) = declared.map(u128::from) else {
+            return;
+        };
+        if d < self.low || d > self.high {
+            let nearest = d.clamp(self.low, self.high);
+            warnings.push(format!(
+                "{label} declares {d} ticks; {source} gives {nearest} ticks ({scale} ticks/s)"
+            ));
+        }
+    }
+}
+
+fn track_duration(
+    reader: &mut (impl Read + Seek),
+    track: &[BoxRef],
+    media: &[BoxRef],
+    sample_ticks: u64,
+    movie_scale: Option<u32>,
+    warnings: &mut Vec<String>,
+) -> io::Result<Option<MovieTicks>> {
+    let Some(tkhd) = timing(reader, track, b"tkhd")? else {
+        return Ok(None);
+    };
+    let Some(mdhd) = timing(reader, media, b"mdhd")? else {
+        return Ok(None);
+    };
+    let id = tkhd.scale_or_id;
+    let media_scale = mdhd.scale_or_id;
+    if media_scale == 0 {
+        return Ok(None);
+    }
+    let exact = u128::from(sample_ticks);
+    MovieTicks {
+        low: exact,
+        high: exact,
+    }
+    .compare(
+        &format!("track {id} mdhd"),
+        mdhd.duration,
+        media_scale,
+        "stts",
+        warnings,
+    );
+    let Some(scale) = movie_scale.filter(|&s| s != 0) else {
+        return Ok(None);
+    };
+    let mut expected = None;
+    if let Some(edts) = optional(track, b"edts")? {
+        let edits = children(reader, edts.body.clone())?;
+        if let Some(elst) = optional(&edits, b"elst")? {
+            let list = match table::<Elst>(reader, elst) {
+                Ok(list) => list,
+                Err(error) => {
+                    warnings.push(format!(
+                        "track {id} presentation duration unavailable: {error}"
+                    ));
+                    return Ok(None);
+                }
+            };
+            if !list.entries.is_empty() {
+                // Segment durations already use movie time, including empty
+                // edits, dwells, repeated segments, and non-unit playback rates.
+                let sum = list
+                    .entries
+                    .iter()
+                    .map(|e| u128::from(e.segment_duration))
+                    .sum();
+                expected = Some((
+                    MovieTicks {
+                        low: sum,
+                        high: sum,
+                    },
+                    "elst",
+                ));
+            }
+        }
+    }
+    let (ticks, source) = expected.unwrap_or_else(|| {
+        let numerator = exact * u128::from(scale);
+        let divisor = u128::from(media_scale);
+        (
+            MovieTicks {
+                low: numerator / divisor,
+                high: numerator.div_ceil(divisor),
+            },
+            "rescaled stts",
+        )
+    });
+    ticks.compare(
+        &format!("track {id} tkhd"),
+        tkhd.duration,
+        scale,
+        source,
+        warnings,
+    );
+    Ok(Some(ticks))
+}
+
 #[derive(Debug)]
 struct Chunk {
     start: u64,
@@ -156,11 +323,13 @@ fn track_chunks(
     track: &BoxRef,
     number: usize,
     chunks: &mut Vec<Chunk>,
-) -> io::Result<u64> {
-    let mut boxes = children(reader, track.body.clone())?;
-    for kind in [b"mdia", b"minf", b"stbl"] {
-        boxes = children(reader, one(&boxes, kind)?.body.clone())?;
-    }
+    movie_scale: Option<u32>,
+    warnings: &mut Vec<String>,
+) -> io::Result<(u64, Option<MovieTicks>)> {
+    let track_boxes = children(reader, track.body.clone())?;
+    let media = children(reader, one(&track_boxes, b"mdia")?.body.clone())?;
+    let minf = children(reader, one(&media, b"minf")?.body.clone())?;
+    let boxes = children(reader, one(&minf, b"stbl")?.body.clone())?;
     if boxes.iter().any(|b| b.kind == FourCC::new(b"stz2")) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -241,8 +410,11 @@ fn track_chunks(
     if sample != count {
         return Err(invalid("stsz contains unmapped samples"));
     }
-    check_sample_tables(reader, &boxes, count)?;
-    Ok(count)
+    let ticks = check_sample_tables(reader, &boxes, count)?;
+    Ok((
+        count,
+        track_duration(reader, &track_boxes, &media, ticks, movie_scale, warnings)?,
+    ))
 }
 
 /// Check that all indexed chunks fit inside individual mdat payloads and no
@@ -274,10 +446,34 @@ pub fn validate_output(path: impl AsRef<Path>) -> io::Result<Report> {
     }
     let mut chunks = Vec::new();
     let mut report = Report::default();
+    let header = timing(&mut reader, &movie, b"mvhd")?;
+    let scale = header.as_ref().map(|h| h.scale_or_id);
+    let mut longest = Some(MovieTicks { low: 0, high: 0 });
     for track in movie.iter().filter(|b| b.kind == FourCC::new(b"trak")) {
         report.tracks += 1;
-        report.samples += track_chunks(&mut reader, track, report.tracks, &mut chunks)
-            .map_err(|e| io::Error::new(e.kind(), format!("track {}: {e}", report.tracks)))?;
+        let (samples, duration) = track_chunks(
+            &mut reader,
+            track,
+            report.tracks,
+            &mut chunks,
+            scale,
+            &mut report.warnings,
+        )
+        .map_err(|e| io::Error::new(e.kind(), format!("track {}: {e}", report.tracks)))?;
+        report.samples += samples;
+        longest = longest.zip(duration).map(|(a, b)| MovieTicks {
+            low: a.low.max(b.low),
+            high: a.high.max(b.high),
+        });
+    }
+    if let (Some(longest), Some(header)) = (longest, header) {
+        longest.compare(
+            "movie mvhd",
+            header.duration,
+            header.scale_or_id,
+            "longest track presentation",
+            &mut report.warnings,
+        );
     }
     if report.tracks == 0 {
         return Err(invalid("missing trak"));
